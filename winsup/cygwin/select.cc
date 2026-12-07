@@ -1892,6 +1892,35 @@ init_tls_select_info ()
   return true;
 }
 
+
+static select_socket_info direct_socket_wait;
+
+static bool
+try_direct_socket_wait (select_record *me, select_stuff *stuff)
+{
+  select_record *s = &stuff->start;
+  int count = 0;
+
+  while ((s = s->next))
+    if (s->startup != start_thread_socket
+	|| ++count > MAXIMUM_WAIT_OBJECTS - 3)
+      return false;
+  if (!init_tls_select_info ())
+    return false;
+
+
+  bool ready = false;
+  for (s = &stuff->start; (s = s->next); )
+    if (peek_socket (s, false))
+      ready = true;
+  if (ready)
+    SetEvent (_my_tls.locals.select.sockevt);
+  stuff->device_specific_socket = &direct_socket_wait;
+  me->h = ready ? _my_tls.locals.select.sockevt
+		: ((fhandler_socket_wsock *) me->fh)->wsock_event ();
+  return true;
+}
+
 static int
 start_thread_socket (select_record *me, select_stuff *stuff)
 {
@@ -1899,9 +1928,19 @@ start_thread_socket (select_record *me, select_stuff *stuff)
 
   if ((si = (select_socket_info *) stuff->device_specific_socket))
     {
-      me->h = *si->thread;
+      if (si == &direct_socket_wait)
+	{
+	  HANDLE evt = _my_tls.locals.select.sockevt;
+	  me->h = (WaitForSingleObject (evt, 0) == WAIT_OBJECT_0)
+		  ? evt : ((fhandler_socket_wsock *) me->fh)->wsock_event ();
+	}
+      else
+	me->h = *si->thread;
       return 1;
     }
+
+  if (try_direct_socket_wait (me, stuff))
+    return 1;
 
   si = new select_socket_info;
 
@@ -1972,6 +2011,12 @@ socket_cleanup (select_record *, select_stuff *stuff)
   select_printf ("si %p si->thread %p", si, si ? si->thread : NULL);
   if (!si)
     return;
+  if (si == &direct_socket_wait)
+    {
+      ResetEvent (_my_tls.locals.select.sockevt);
+      stuff->device_specific_socket = NULL;
+      return;
+    }
   if (si->thread)
     {
       SetEvent (si->w4[0]);
